@@ -1,0 +1,49 @@
+x-cinema: &cinema
+  build: .
+  env_file: .env
+  environment:
+    DATABASE_PATH: /data/cinema.sqlite3
+    CELERY_BROKER_URL: redis://redis:6379/0
+    MINIO_ENDPOINT: minio:9000
+  volumes:
+    - database:/data
+
+services:
+  api:
+    <<: *cinema
+    ports:
+      - "${API_BIND:-127.0.0.1}:${API_PORT:-8000}:8000"
+    restart: unless-stopped
+  worker:
+    <<: *cinema
+    command: ["celery", "-A", "src.notifications.tasks", "worker", "--concurrency=1", "--loglevel=INFO"]
+    depends_on: [redis]
+    restart: unless-stopped
+  beat:
+    <<: *cinema
+    command: ["celery", "-A", "src.notifications.tasks", "beat", "--schedule=/tmp/celerybeat", "--loglevel=INFO"]
+    depends_on: [redis]
+    restart: unless-stopped
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+  minio:
+    build:
+      context: .
+      dockerfile: docker/minio/Dockerfile
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+    volumes:
+      - objects:/data
+    restart: unless-stopped
+  mailpit:
+    image: axllent/mailpit:v1.34.1
+    profiles: [development]
+    ports:
+      - "127.0.0.1:${MAILPIT_PORT:-8025}:8025"
+
+volumes:
+  database:
+  objects:

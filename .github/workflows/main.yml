@@ -1,0 +1,58 @@
+name: Online Cinema
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pipx install poetry==2.5.2
+      - run: poetry install --no-root
+      - run: poetry run ruff check .
+      - run: poetry run mypy src --exclude src/tests
+      - run: poetry run python -m pytest --cov=src --cov-report=term-missing --cov-report=xml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage.xml
+      - run: cp .env.sample .env && docker compose build
+
+  deploy:
+    needs: checks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CINEMA_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency: cinema-production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy the tested commit to EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_KEY" > ~/.ssh/cinema
+          printf '%s\n' "$EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          target="$EC2_USER@$EC2_HOST"
+          tar -czf /tmp/cinema-release.tgz src commands docker pyproject.toml poetry.lock Dockerfile docker-compose.yml .dockerignore
+          scp -i ~/.ssh/cinema /tmp/cinema-release.tgz "$target:cinema-release.tgz"
+          ssh -i ~/.ssh/cinema "$target" 'set -eu
+            mkdir -p "$HOME/cinema"
+            cd "$HOME/cinema"
+            test -s .env
+            tar -xzf "$HOME/cinema-release.tgz"
+            docker compose up -d --build
+            set -a
+            . ./.env
+            set +a
+            curl --fail --retry 10 --retry-connrefused "http://127.0.0.1:${API_PORT:-8000}/health"'
