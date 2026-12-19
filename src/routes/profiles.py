@@ -1,67 +1,45 @@
-import io
-import secrets
-from datetime import date
+from fastapi import APIRouter, Response, UploadFile
 
-from fastapi import APIRouter, UploadFile
-
-from ..config.http import fail
-from ..database.session_sqlite import DB, connect
-from ..schemas.profiles import Profile
-from ..security.token_manager import User
-from ..storages.s3 import storage
+from src.database.session import DB
+from src.schemas.profiles import Profile
+from src.security.token_manager import AuthUser
+from src.services import profiles as service
+from src.storages import s3
 
 router = APIRouter(tags=["Profiles"])
 
 
 @router.get("/account/me")
-def me(user: User, db: DB):
+def me(user: AuthUser, db: DB):
     """Return account information and optional profile."""
-    profile = db.execute("SELECT * FROM user_profiles WHERE user_id=?", (user["id"],)).fetchone()
-    return {"id": user["id"], "email": user["email"], "role": user["role"],
-            "profile": dict(profile) if profile else None}
+    return service.account_view(db, user)
 
 
 @router.put("/account/profile")
-def update_profile(body: Profile, user: User):
+def update_profile(body: Profile, user: AuthUser):
     """Replace the editable profile fields."""
-    if body.date_of_birth and body.date_of_birth > date.today():
-        raise fail(422, "Date of birth cannot be in the future")
-    with connect(write=True) as db:
-        db.execute(
-            """INSERT INTO user_profiles(user_id,first_name,last_name,gender,date_of_birth,info)
-               VALUES (?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
-               first_name=excluded.first_name,last_name=excluded.last_name,gender=excluded.gender,
-               date_of_birth=excluded.date_of_birth,info=excluded.info""",
-            (user["id"], body.first_name, body.last_name, body.gender,
-             body.date_of_birth.isoformat() if body.date_of_birth else None, body.info),
-        )
-        return me(user, db)
+    return service.update_profile(user, body)
 
 
 @router.put("/account/avatar")
-def upload_avatar(file: UploadFile, user: User):
-    """Upload a PNG or JPEG avatar to the private MinIO bucket."""
-    data = file.file.read(2 * 1024 * 1024 + 1)
-    if len(data) > 2 * 1024 * 1024:
-        raise fail(413, "Avatar exceeds 2 MiB")
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        kind = "png"
-    elif data.startswith(b"\xff\xd8\xff"):
-        kind = "jpeg"
-    else:
-        raise fail(422, "Upload a PNG or JPEG")
-    client = storage()
-    if not client.bucket_exists("avatars"):
-        from minio.error import S3Error
+def upload_avatar(file: UploadFile, user: AuthUser):
+    """Upload a PNG or JPEG avatar to the private MinIO bucket and remove the previous one."""
+    data = file.file.read(service.AVATAR_LIMIT + 1)
+    object_name = service.replace_avatar(user.id, data, s3.storage())
+    return {"avatar": object_name, "avatar_url": "/account/avatar"}
 
-        try:
-            client.make_bucket("avatars")
-        except S3Error as error:
-            if error.code not in {"BucketAlreadyOwnedByYou", "BucketAlreadyExists"}:
-                raise
-    object_name = f"{user['id']}/{secrets.token_hex(16)}"
-    client.put_object("avatars", object_name, io.BytesIO(data), len(data), content_type=f"image/{kind}")
-    with connect(write=True) as db:
-        db.execute("""INSERT INTO user_profiles(user_id,avatar) VALUES (?,?)
-                      ON CONFLICT(user_id) DO UPDATE SET avatar=excluded.avatar""", (user["id"], object_name))
-    return {"avatar": object_name}
+
+@router.get("/account/avatar", response_class=Response,
+            responses={200: {"content": {"image/png": {}, "image/jpeg": {}}}})
+def get_avatar(user: AuthUser, db: DB):
+    """Download the signed-in user's avatar."""
+    data, content_type = service.read_avatar(db, user.id, s3.storage())
+    return Response(data, media_type=content_type, headers={"Cache-Control": "private, max-age=300"})
+
+
+@router.get("/users/{user_id}/avatar", response_class=Response,
+            responses={200: {"content": {"image/png": {}, "image/jpeg": {}}}})
+def get_user_avatar(user_id: int, _: AuthUser, db: DB):
+    """Download another user's avatar, for example to show it next to their comments."""
+    data, content_type = service.read_avatar(db, user_id, s3.storage())
+    return Response(data, media_type=content_type, headers={"Cache-Control": "private, max-age=300"})
