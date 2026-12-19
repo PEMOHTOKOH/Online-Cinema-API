@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from fastapi import Query
 from pydantic import BaseModel, Field, StringConstraints
 
-from .common import Text
+from src.schemas.common import Text
 
 Reference = Literal["genres", "stars", "directors", "certifications"]
 
