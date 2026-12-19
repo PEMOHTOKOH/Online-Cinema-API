@@ -1,51 +1,15 @@
-import hashlib
-import hmac
-import json
-import time
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlparse
 
 import pytest
 import stripe
-from fastapi.testclient import TestClient
+from sqlalchemy import update
 
-from src.routes import media
-from src.database.session_sqlite import connect
+from src.database.models import ActivationToken, Movie
+from src.database.session import session_scope
 from src.notifications.tasks import purge_tokens
-from src.main import app
-from src.routes.media import byte_range
-
-PASSWORD = "StudyPassword!123"
-
-
-@pytest.fixture
-def client(tmp_path, monkeypatch):
-    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "test.sqlite3"))
-    monkeypatch.setenv("JWT_SECRET", "local-tests-signing-secret-only-12345")
-    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_placeholder")
-    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "whsec_test")
-    with TestClient(app) as test_client:
-        yield test_client
-
-
-def get_token():
-    with connect() as db:
-        body = db.execute("SELECT body FROM email_outbox ORDER BY id DESC LIMIT 1").fetchone()[0]
-    return parse_qs(urlparse(body).query)["token"][0]
-
-
-def signup(client, email):
-    body = {"email": email, "password": PASSWORD}
-    assert client.post("/account/register", json=body).status_code == 201
-    assert client.post("/account/activate", json={"token": get_token()}).status_code == 200
-    return body
-
-
-def login(client, body):
-    response = client.post("/account/login", json=body)
-    assert response.status_code == 200
-    tokens = response.json()
-    return {"Authorization": "Bearer " + tokens["access_token"]}, tokens
+from src.services.media import byte_range
+from src.storages import s3
+from src.tests.helpers import PASSWORD, create_movie, get_token, login, webhook
 
 
 def test_activation_expiry_password_reset_and_revocation(client):
@@ -55,8 +19,8 @@ def test_activation_expiry_password_reset_and_revocation(client):
     assert client.post("/account/register", json={**body, "email": "Reader@example.com"}).status_code == 409
     assert client.post("/account/login", json=body).status_code == 401
     old = get_token()
-    with connect(write=True) as db:
-        db.execute("UPDATE activation_tokens SET expires_at=0")
+    with session_scope(write=True) as db:
+        db.execute(update(ActivationToken).values(expires_at=0))
     assert client.post("/account/activate", json={"token": old}).status_code == 404
     assert purge_tokens() == 1
     assert client.post("/account/resend-activation", json={"email": body["email"]}).status_code == 202
@@ -81,27 +45,6 @@ def test_activation_expiry_password_reset_and_revocation(client):
     headers, _ = login(client, {**body, "password": reset["password"]})
     assert client.post("/account/change-password", headers=headers,
                        json={"old_password": reset["password"], "password": PASSWORD}).status_code == 200
-
-
-def create_movie(client, headers, **changes):
-    body = {"name": "Night Train", "year": 2024, "time": 93, "imdb": 8, "votes": 1000,
-            "description": "A mystery aboard a train", "price": "5.25",
-            "certification_id": 1, "genre_ids": [1], "star_ids": [1], **changes}
-    response = client.post("/admin/movies", headers=headers, json=body)
-    assert response.status_code == 201, response.text
-    return response.json()["id"]
-
-
-@pytest.fixture
-def accounts(client):
-    reader, _ = login(client, signup(client, "reader@example.com"))
-    staff_body = signup(client, "staff@example.com")
-    with connect(write=True) as db:
-        db.execute("UPDATE users SET group_id=2 WHERE email=?", (staff_body["email"],))
-    staff, _ = login(client, staff_body)
-    for table, name in [("genres", "Mystery"), ("stars", "Alex Lane"), ("certifications", "PG")]:
-        assert client.post(f"/admin/references/{table}", headers=staff, json={"name": name}).status_code == 201
-    return reader, staff
 
 
 def test_catalog_reactions_comments_and_permissions(client, accounts):
@@ -129,14 +72,6 @@ def test_catalog_reactions_comments_and_permissions(client, accounts):
     assert [n["kind"] for n in client.get("/notifications", headers=reader).json()] == ["like", "reply"]
 
 
-def webhook(client, kind, obj):
-    body = json.dumps({"id": "evt_test", "object": "event", "type": kind, "data": {"object": obj}})
-    timestamp = str(int(time.time()))
-    signature = hmac.new(b"whsec_test", f"{timestamp}.{body}".encode(), hashlib.sha256).hexdigest()
-    return client.post("/payments/stripe/webhook", content=body,
-                       headers={"Stripe-Signature": f"t={timestamp},v1={signature}"})
-
-
 def test_checkout_webhook_and_refund(client, accounts, monkeypatch):
     reader, staff = accounts
     movie = create_movie(client, staff)
@@ -149,8 +84,8 @@ def test_checkout_webhook_and_refund(client, accounts, monkeypatch):
     assert order["total_amount"] == "5.25"
     assert client.post("/orders", headers=reader).status_code == 409
     checkout = f"/orders/{order['id']}/checkout"
-    with connect(write=True) as db:
-        db.execute("UPDATE movies SET price=600 WHERE id=?", (movie,))
+    with session_scope(write=True) as db:
+        db.execute(update(Movie).where(Movie.id == movie).values(price=600))
     assert client.post(checkout, headers=reader, json={"total_amount": "5.25"}).status_code == 409
     monkeypatch.setattr(stripe.checkout.Session, "create",
                         lambda **kwargs: SimpleNamespace(id="cs_test", url="https://example.com/checkout"))
@@ -175,9 +110,10 @@ def test_checkout_webhook_and_refund(client, accounts, monkeypatch):
         return SimpleNamespace(stream=lambda _: [stored[key][offset:offset + length]],
                                close=lambda: None, release_conn=lambda: None)
 
-    monkeypatch.setattr(media, "storage", lambda: SimpleNamespace(
-        bucket_exists=lambda _: True, put_object=put_object,
-        stat_object=lambda _, key: SimpleNamespace(size=len(stored[key])), get_object=get_object,
+    monkeypatch.setattr(s3, "minio_client", lambda: SimpleNamespace(
+        bucket_exists=lambda _: True, put_object=put_object, remove_object=lambda _, key: stored.pop(key),
+        stat_object=lambda _, key: SimpleNamespace(size=len(stored[key]), content_type="video/mp4"),
+        get_object=get_object,
     ))
     uploaded = client.put(f"/admin/movies/{movie}/video", headers=staff,
                           files={"file": ("movie.mp4", video_data, "video/mp4")})

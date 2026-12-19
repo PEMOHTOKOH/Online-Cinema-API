@@ -1,5 +1,4 @@
 import os
-import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -9,13 +8,17 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
-from .config.settings import base_url
-from .database.session_sqlite import connect, initialize
-from .routes import accounts, commerce, media, movies, profiles
-from .schemas.accounts import Login
-from .schemas.common import Text
-from .security.token_manager import User
+from src.config.settings import base_url
+from src.database.models import UserGroup
+from src.database.session import initialize, session_scope
+from src.routes import accounts, commerce, media, movies, profiles
+from src.schemas.accounts import Login
+from src.schemas.common import Text
+from src.security.token_manager import AuthUser
+from src.storages.s3 import StorageError, StorageObjectNotFound
 
 
 @asynccontextmanager
@@ -33,11 +36,18 @@ app.include_router(commerce.router)
 app.include_router(media.router)
 
 
-@app.exception_handler(sqlite3.IntegrityError)
-async def constraint(_: Request, error: sqlite3.IntegrityError):
-    if "FOREIGN KEY" in str(error):
+@app.exception_handler(IntegrityError)
+async def constraint(_: Request, error: IntegrityError):
+    if "FOREIGN KEY" in str(error.orig):
         return JSONResponse({"detail": "A reference does not exist or is still in use"}, 409)
     return JSONResponse({"detail": "This record conflicts with existing data"}, 409)
+
+
+@app.exception_handler(StorageError)
+async def storage_error(_: Request, error: StorageError):
+    if isinstance(error, StorageObjectNotFound):
+        return JSONResponse({"detail": "The requested file was not found"}, 404)
+    return JSONResponse({"detail": "File storage is temporarily unavailable. Try again later"}, 503)
 
 
 @app.exception_handler(stripe.StripeError)
@@ -57,8 +67,8 @@ async def invalid_request(_: Request, error: RequestValidationError):
 @app.get("/health", tags=["Service"])
 def health():
     """Check that the service can query its database."""
-    with connect() as db:
-        db.execute("SELECT 1 FROM user_groups LIMIT 1")
+    with session_scope() as db:
+        db.scalar(select(UserGroup.id).limit(1))
     return {"status": "ok"}
 
 
@@ -112,12 +122,12 @@ def open_docs(request: Request, email: Annotated[Text, Form()], password: Annota
 
 
 @app.get("/docs", include_in_schema=False)
-def swagger(_: User):
+def swagger(_: AuthUser):
     response = get_swagger_ui_html(openapi_url="/openapi.json", title="Online Cinema API")
     response.headers["Cache-Control"] = "no-store"
     return response
 
 
 @app.get("/openapi.json", include_in_schema=False)
-def openapi(_: User):
+def openapi(_: AuthUser):
     return JSONResponse(app.openapi(), headers={"Cache-Control": "no-store"})

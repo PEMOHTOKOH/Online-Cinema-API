@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .common import Text
+from src.schemas.common import Text
 
 
 class Profile(BaseModel):
