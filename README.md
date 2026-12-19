@@ -55,15 +55,17 @@ Swagger and the OpenAPI JSON schema require an active account. Signing in to Swa
 
 ```text
 src/
-  main.py          # FastAPI app and router registration
+  main.py          # FastAPI app, router registration, and error handlers
   config/          # Settings and shared HTTP helpers
-  database/        # SQLite connection, schema, and administrator setup
-  notifications/   # Email queue and Celery tasks
-  routes/          # Accounts, profiles, catalog, purchases, and video
+  database/        # SQLAlchemy models, engine and sessions, administrator setup
+  notifications/   # Email outbox and Celery tasks
+  routes/          # HTTP layer: request parsing, dependencies, and responses only
+  services/        # Business logic: accounts, profiles, catalog, commerce, and video
   schemas/         # Request models
   security/        # Passwords, JWTs, and roles
-  storages/        # MinIO client
+  storages/        # MinIO wrapper that turns storage failures into StorageError
   tests/
+    conftest.py    # Test client, accounts, and an in-memory MinIO fake
     test_integration/
 commands/          # API container startup script
 docker/            # MinIO and test Dockerfiles
@@ -85,9 +87,12 @@ The API records the payment and grants access after verifying the signed webhook
 
 ## Data and services
 
-- SQLite runs in WAL mode. The API and Celery share the database directory. Monetary values are stored as integer USD cents and returned as decimal strings.
-- Redis acts as the Celery broker. Celery Beat clears expired tokens hourly. A worker sends emails over SMTP from a transactional outbox.
-- MinIO stores avatars and videos in private buckets. Docker builds MinIO from a [pinned source release](https://github.com/minio/minio/releases/tag/RELEASE.2025-10-15T17-29-55Z) on the first build.
+- The data layer uses the SQLAlchemy 2.0 ORM (`src/database/models.py`). Tables are created on startup. SQLite runs in WAL mode, and write sessions start with `BEGIN IMMEDIATE`. Set `DATABASE_URL` to use another database, or `DATABASE_PATH` for the SQLite file. The API and Celery share the database directory. Monetary values are stored as integer USD cents and returned as decimal strings.
+- The schema changed in this version (for example, the email outbox has new columns). If you have a database from an earlier version, remove it (`docker compose down -v`, or delete `cinema.sqlite3`) and create the administrator again.
+- Stripe requests never run inside a database transaction. Each flow reads the order, calls Stripe, then re-checks the order in a short write transaction. If the order changed in the meantime, the API expires the new Checkout session and returns `409`.
+- Movie lists load genres, stars, and directors in one batch query per relation, so the number of queries does not grow with the page size.
+- Redis acts as the Celery broker. Celery Beat clears expired tokens hourly. A worker sends emails over SMTP from a transactional outbox. Each email has a status (`pending`, `sending`, `sent`, or `failed`). A worker claims a batch in one transaction, so two workers never send the same email. A failed email is retried with exponential backoff and marked `failed` after five attempts. A claim from a crashed worker is released after five minutes. Sent emails are kept for 30 days, and each one carries a stable `Message-ID` so mail servers can drop duplicates.
+- MinIO stores avatars and videos in private buckets. `GET /account/avatar` returns your avatar, and `GET /users/{user_id}/avatar` returns another user's avatar to signed-in users. When an avatar or video is replaced, the previous object is deleted after the database is updated. If MinIO is unreachable, the API returns `503` instead of an unhandled error. Docker builds MinIO from a [pinned source release](https://github.com/minio/minio/releases/tag/RELEASE.2025-10-15T17-29-55Z) on the first build.
 - A movie's `available` field controls whether it can be purchased. The order API reports any movies it excluded.
 - Swagger covers the API workflows. The app also provides pages for sign-in, email confirmation, password reset, and the return from Checkout.
 
@@ -102,7 +107,7 @@ poetry run python -m pytest --cov=src --cov-report=term-missing
 
 To run the tests in Docker, use `docker compose -f docker-compose-tests.yml run --build --rm tests`.
 
-The tests use a temporary SQLite database. They stub outgoing Stripe Checkout and refund calls and verify webhook signatures with the Stripe SDK.
+The tests use a temporary SQLite database and an in-memory MinIO fake. They stub outgoing Stripe Checkout and refund calls, verify webhook signatures with the Stripe SDK, and check that no transaction is open during Stripe calls, that the movie list runs a fixed number of queries, and how the email outbox retries.
 
 ## GitHub Actions and EC2
 
