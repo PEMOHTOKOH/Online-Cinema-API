@@ -1,6 +1,8 @@
-import sqlite3
+from sqlalchemy.orm import Session
+
+from src.database.models import EmailOutbox
 
 
-def outbox(db: sqlite3.Connection, email: str, subject: str, body: str) -> None:
-    db.execute("INSERT INTO email_outbox(recipient,subject,body) VALUES (?,?,?)",
-               (email, subject, body))
+def enqueue_email(db: Session, recipient: str, subject: str, body: str) -> None:
+    """Queue an email in the same transaction as the change that triggers it."""
+    db.add(EmailOutbox(recipient=recipient, subject=subject, body=body))

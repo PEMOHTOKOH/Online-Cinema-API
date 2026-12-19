@@ -2,7 +2,7 @@ from typing import Literal
 
 from pydantic import BaseModel, EmailStr, Field
 
-from .common import Password
+from src.schemas.common import Password
 
 Role = Literal["USER", "MODERATOR", "ADMIN"]
 

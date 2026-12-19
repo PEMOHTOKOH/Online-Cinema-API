@@ -1,18 +1,30 @@
 import hashlib
 import os
-import sqlite3
-from typing import Annotated
+from dataclasses import dataclass
+from typing import Annotated, Any
 
 import jwt
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-from ..config.http import fail
-from ..config.settings import now
-from ..database.session_sqlite import DB
+from src.config.http import fail
+from src.config.settings import now
+from src.database.models import RefreshToken, User, UserGroup
+from src.database.session import session_scope
 
 bearer = HTTPBearer(auto_error=False)
 Bearer = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]
+
+
+@dataclass(frozen=True)
+class CurrentUser:
+    id: int
+    email: str
+    group_id: int
+    role: str
+    session: str
 
 
 def digest(value: str) -> str:
@@ -31,7 +43,7 @@ def encode(user_id: int, session: str, kind: str, expiration: int) -> str:
                        "exp": expiration, "iat": now()}, key(), algorithm="HS256")
 
 
-def load_session(db: sqlite3.Connection, token: str, kind: str) -> sqlite3.Row:
+def decode(token: str, kind: str) -> dict[str, Any]:
     try:
         claims = jwt.decode(token, key(), algorithms=["HS256"],
                             options={"require": ["exp", "sub", "sid", "kind"]})
@@ -39,39 +51,46 @@ def load_session(db: sqlite3.Connection, token: str, kind: str) -> sqlite3.Row:
         raise fail(401, "Invalid or expired token") from error
     if claims["kind"] != kind:
         raise fail(401, "Invalid token type")
+    return claims
+
+
+def load_session(db: Session, token: str, kind: str) -> CurrentUser:
+    claims = decode(token, kind)
     row = db.execute(
-        """SELECT u.id,u.email,u.group_id,g.name AS role,r.token AS session
-           FROM users u JOIN refresh_tokens r ON r.user_id=u.id
-           JOIN user_groups g ON g.id=u.group_id
-           WHERE u.id=? AND r.token=? AND r.expires_at>? AND u.is_active=1""",
-        (claims["sub"], digest(claims["sid"]), now()),
-    ).fetchone()
+        select(User.id, User.email, User.group_id, UserGroup.name, RefreshToken.token)
+        .join(UserGroup, UserGroup.id == User.group_id)
+        .join(RefreshToken, RefreshToken.user_id == User.id)
+        .where(User.id == int(claims["sub"]), RefreshToken.token == digest(claims["sid"]),
+               RefreshToken.expires_at > now(), User.is_active.is_(True))
+    ).first()
     if row is None:
         raise fail(401, "Session revoked")
-    return row
+    return CurrentUser(id=row[0], email=row[1], group_id=row[2], role=row[3], session=row[4])
 
 
-def current_user(request: Request, db: DB, credentials: Bearer) -> sqlite3.Row:
+def current_user(request: Request, credentials: Bearer) -> CurrentUser:
     token = credentials.credentials if credentials else request.cookies.get("cinema_docs")
     if not token:
         raise fail(401, "Sign in to continue")
-    return load_session(db, token, "access")
+    # A short session of its own: authentication must not keep a transaction open for the whole request.
+    with session_scope() as db:
+        return load_session(db, token, "access")
 
 
-User = Annotated[sqlite3.Row, Depends(current_user)]
+AuthUser = Annotated[CurrentUser, Depends(current_user)]
 
 
-def moderator(user: User) -> sqlite3.Row:
-    if user["group_id"] < 2:
+def moderator(user: AuthUser) -> CurrentUser:
+    if user.group_id < 2:
         raise fail(403, "Moderator access required")
     return user
 
 
-def admin(user: User) -> sqlite3.Row:
-    if user["group_id"] != 3:
+def admin(user: AuthUser) -> CurrentUser:
+    if user.group_id != 3:
         raise fail(403, "Administrator access required")
     return user
 
 
-Moderator = Annotated[sqlite3.Row, Depends(moderator)]
-Admin = Annotated[sqlite3.Row, Depends(admin)]
+Moderator = Annotated[CurrentUser, Depends(moderator)]
+Admin = Annotated[CurrentUser, Depends(admin)]
