@@ -15,8 +15,11 @@ from src.tests.helpers import PASSWORD, create_movie, get_token, login, webhook
 def test_activation_expiry_password_reset_and_revocation(client):
     body = {"email": "reader@example.com", "password": PASSWORD}
     assert client.post("/account/register", json={**body, "password": "weak"}).status_code == 422
-    assert client.post("/account/register", json=body).status_code == 201
-    assert client.post("/account/register", json={**body, "email": "Reader@example.com"}).status_code == 409
+    first = client.post("/account/register", json=body)
+    assert first.status_code == 201
+    # A repeated registration looks the same, so the API does not reveal which emails exist.
+    again = client.post("/account/register", json={**body, "email": "Reader@example.com"})
+    assert (again.status_code, again.json()) == (201, first.json())
     assert client.post("/account/login", json=body).status_code == 401
     old = get_token()
     with session_scope(write=True) as db:

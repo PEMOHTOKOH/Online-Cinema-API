@@ -36,10 +36,22 @@ def _issue_email(db: Session, user: User, purpose: Purpose) -> None:
 
 
 def register(email: str, password: str) -> None:
+    """Create an account without revealing whether the email is already registered.
+
+    The response is the same either way. The mailbox owner learns what happened instead:
+    an inactive account gets a fresh activation link, an active one gets a sign-in notice.
+    """
     hashed = hasher.hash(password)
     with session_scope(write=True) as db:
-        if db.scalar(select(User.id).where(User.email == email.lower())):
-            raise fail(409, "Email already registered")
+        existing = db.scalar(select(User).where(User.email == email.lower()))
+        if existing is not None:
+            if existing.is_active:
+                enqueue_email(db, existing.email, "Online Cinema | you already have an account",
+                              "Someone tried to register with this email. If it was you, sign in or reset "
+                              f"your password: {base_url()}/account/forgot-password")
+            else:
+                _issue_email(db, existing, "activation")
+            return
         user = User(email=email.lower(), hashed_password=hashed)
         db.add(user)
         db.flush()

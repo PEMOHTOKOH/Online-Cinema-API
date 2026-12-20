@@ -13,7 +13,10 @@ router = APIRouter(tags=["Accounts"])
 
 @router.post("/account/register", status_code=201)
 def register(body: Register):
-    """Create an inactive user and queue a 24-hour activation email."""
+    """Create an inactive user and queue a 24-hour activation email.
+
+    The response does not reveal whether the email is already registered.
+    """
     service.register(body.email, body.password)
     return {"message": "Check your email for the activation link"}
 
