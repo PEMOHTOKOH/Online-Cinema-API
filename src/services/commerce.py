@@ -283,8 +283,9 @@ def checkout(user_id: int, email: str, order_id: int, confirmed_total: str) -> d
             for item in order.items:
                 item.price_at_order = prices[item.id]
             order.total_amount, order.checkout_id, order.checkout_url = total, created.id, created.url
-    except HTTPException:
-        # The transaction is closed here, so expiring the unused Stripe session holds no lock.
+    except Exception:
+        # Conflict or database error (e.g. "database is locked"): the transaction is closed here,
+        # so the unused Stripe session is expired without holding a lock.
         _expire_quietly(created.id)
         raise
     return {"checkout_url": str(created.url), "total_amount": money(total)}

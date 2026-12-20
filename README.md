@@ -87,14 +87,27 @@ The API records the payment and grants access after verifying the signed webhook
 
 ## Data and services
 
-- The data layer uses the SQLAlchemy 2.0 ORM (`src/database/models.py`). Tables are created on startup. SQLite runs in WAL mode, and write sessions start with `BEGIN IMMEDIATE`. Set `DATABASE_URL` to use another database, or `DATABASE_PATH` for the SQLite file. The API and Celery share the database directory. Monetary values are stored as integer USD cents and returned as decimal strings.
-- The schema changed in this version (for example, the email outbox has new columns). If you have a database from an earlier version, remove it (`docker compose down -v`, or delete `cinema.sqlite3`) and create the administrator again.
+- The data layer uses the SQLAlchemy 2.0 ORM (`src/database/models.py`). SQLite is the supported and tested database: it runs in WAL mode, and write sessions start with `BEGIN IMMEDIATE`. `DATABASE_PATH` sets the SQLite file. The API and Celery share the database directory. Monetary values are stored as integer USD cents and returned as decimal strings.
+- Queries use portable SQL (search uses `ILIKE`, sorting uses `lower()`), so `DATABASE_URL` can point to another database supported by SQLAlchemy, for example PostgreSQL. That setup is not tested in CI, and you need to add its driver (for example `psycopg`) to the dependencies. On SQLite, the app replaces the built-in `lower()`, which only handles ASCII, so search ignores case in any language.
+- Alembic manages the schema (`alembic.ini`, migrations in `src/database/migrations/versions`). The API container runs `alembic upgrade head` before it starts, and the app also applies pending migrations on startup. A database created by the previous version (before migrations existed) is adopted as the initial revision, and its data is kept. Celery workers never migrate the schema.
 - Stripe requests never run inside a database transaction. Each flow reads the order, calls Stripe, then re-checks the order in a short write transaction. If the order changed in the meantime, the API expires the new Checkout session and returns `409`.
 - Movie lists load genres, stars, and directors in one batch query per relation, so the number of queries does not grow with the page size.
 - Redis acts as the Celery broker. Celery Beat clears expired tokens hourly. A worker sends emails over SMTP from a transactional outbox. Each email has a status (`pending`, `sending`, `sent`, or `failed`). A worker claims a batch in one transaction, so two workers never send the same email. A failed email is retried with exponential backoff and marked `failed` after five attempts. A claim from a crashed worker is released after five minutes. Sent emails are kept for 30 days, and each one carries a stable `Message-ID` so mail servers can drop duplicates.
 - MinIO stores avatars and videos in private buckets. `GET /account/avatar` returns your avatar, and `GET /users/{user_id}/avatar` returns another user's avatar to signed-in users. When an avatar or video is replaced, the previous object is deleted after the database is updated. If MinIO is unreachable, the API returns `503` instead of an unhandled error. Docker builds MinIO from a [pinned source release](https://github.com/minio/minio/releases/tag/RELEASE.2025-10-15T17-29-55Z) on the first build.
 - A movie's `available` field controls whether it can be purchased. The order API reports any movies it excluded.
+- Registration does not reveal whether an email is already registered, consistent with resending activation and password reset. A repeated registration returns the same response: an inactive account gets a new activation link, and an active one gets an email suggesting a sign-in or a password reset.
 - Swagger covers the API workflows. The app also provides pages for sign-in, email confirmation, password reset, and the return from Checkout.
+
+## Database migrations
+
+After changing a model in `src/database/models.py`, generate a migration, review it, and commit it with the change:
+
+```powershell
+poetry run alembic revision --autogenerate -m "describe the change"
+poetry run alembic upgrade head
+```
+
+`poetry run alembic check` reports models that have no migration yet, and `poetry run alembic downgrade -1` rolls back the latest migration.
 
 ## Checks and tests
 
@@ -107,7 +120,7 @@ poetry run python -m pytest --cov=src --cov-report=term-missing
 
 To run the tests in Docker, use `docker compose -f docker-compose-tests.yml run --build --rm tests`.
 
-The tests use a temporary SQLite database and an in-memory MinIO fake. They stub outgoing Stripe Checkout and refund calls, verify webhook signatures with the Stripe SDK, and check that no transaction is open during Stripe calls, that the movie list runs a fixed number of queries, and how the email outbox retries.
+The tests use a temporary SQLite database and an in-memory MinIO fake. They stub outgoing Stripe Checkout and refund calls, verify webhook signatures with the Stripe SDK, and check that no transaction is open during Stripe calls, that the movie list runs a fixed number of queries, how the email outbox retries, and that the migrations match the models.
 
 ## GitHub Actions and EC2
 

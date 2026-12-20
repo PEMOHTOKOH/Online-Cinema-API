@@ -5,11 +5,14 @@ from contextlib import contextmanager
 from typing import Annotated, Any, TypeVar
 
 from fastapi import Depends
-from sqlalchemy import Engine, create_engine, event, select
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Engine, create_engine, event, inspect
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.config.http import fail
-from src.database.models import Base, UserGroup
 
 T = TypeVar("T")
 
@@ -21,12 +24,17 @@ def database_url() -> str:
     return os.getenv("DATABASE_URL") or f"sqlite:///{os.getenv('DATABASE_PATH', 'cinema.sqlite3')}"
 
 
+def _lower(value: object) -> object:
+    return value.lower() if isinstance(value, str) else value
+
+
 def _configure_sqlite(engine: Engine) -> None:
     @event.listens_for(engine, "connect")
     def on_connect(dbapi_connection: Any, _: Any) -> None:
         # Let SQLAlchemy emit BEGIN itself so write sessions can take the lock up front.
         dbapi_connection.isolation_level = None
-        dbapi_connection.create_function("casefold", 1, str.casefold, deterministic=True)
+        # SQLite's built-in lower() only folds ASCII; this keeps lower()/ILIKE correct for any language.
+        dbapi_connection.create_function("lower", 1, _lower, deterministic=True)
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys = ON")
         cursor.execute("PRAGMA journal_mode = WAL")
@@ -51,13 +59,34 @@ def engines() -> tuple[Engine, Engine]:
         return _engines[url]
 
 
+ROOT = Path(__file__).resolve().parents[2]
+INITIAL_REVISION = "0001"
+_migrated: set[str] = set()
+
+
+def alembic_config() -> Config:
+    config = Config(str(ROOT / "alembic.ini")) if (ROOT / "alembic.ini").exists() else Config()
+    config.set_main_option("script_location", str(Path(__file__).with_name("migrations")))
+    config.attributes["configure_logger"] = False
+    return config
+
+
 def initialize() -> None:
-    read_engine, _ = engines()
-    Base.metadata.create_all(read_engine)
-    with session_scope(write=True) as db:
-        existing = set(db.scalars(select(UserGroup.id)))
-        db.add_all(UserGroup(id=group_id, name=name)
-                   for group_id, name in ((1, "USER"), (2, "MODERATOR"), (3, "ADMIN")) if group_id not in existing)
+    """Bring the database schema up to date with Alembic migrations (once per process and URL)."""
+    url = database_url()
+    if url in _migrated:
+        return
+    _, write_engine = engines()
+    config = alembic_config()
+    # BEGIN IMMEDIATE on SQLite: two processes starting at once cannot run migrations concurrently.
+    with write_engine.begin() as connection:
+        tables = set(inspect(connection).get_table_names())
+        config.attributes["connection"] = connection
+        if "users" in tables and "alembic_version" not in tables:
+            # Database created by create_all before migrations existed: adopt it as the baseline.
+            command.stamp(config, INITIAL_REVISION)
+        command.upgrade(config, "head")
+    _migrated.add(url)
 
 
 @contextmanager

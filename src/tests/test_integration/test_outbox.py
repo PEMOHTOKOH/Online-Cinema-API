@@ -110,3 +110,21 @@ def test_stale_claim_from_crashed_worker_is_recovered(smtp):
     assert tasks.deliver_email() == 1
     row = rows()["a@example.com"]
     assert row.status == "sent" and row.attempts == 2
+
+
+def test_unexpected_error_affects_only_its_own_email(smtp, monkeypatch):
+    queue("a@example.com", "broken@example.com", "c@example.com")
+    original = tasks.build_message
+
+    def build(email):
+        if email.recipient == "broken@example.com":
+            raise ValueError("malformed header")
+        return original(email)
+
+    monkeypatch.setattr(tasks, "build_message", build)
+    assert tasks.deliver_email() == 2
+    state = rows()
+    assert state["a@example.com"].status == state["c@example.com"].status == "sent"
+    broken = state["broken@example.com"]
+    assert broken.status == "pending" and broken.locked_by is None
+    assert broken.last_error.startswith("ValueError")

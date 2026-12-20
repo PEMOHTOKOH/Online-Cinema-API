@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    MetaData,
     String,
     Table,
     Text,
@@ -19,13 +20,23 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
+# Stable constraint names let Alembic alter tables later (SQLite batch mode needs them).
+NAMING_CONVENTION = {
+    "ix": "ix_%(column_0_label)s",
+    "uq": "uq_%(table_name)s_%(column_0_N_name)s",
+    "ck": "ck_%(table_name)s_%(constraint_name)s",
+    "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+    "pk": "pk_%(table_name)s",
+}
+
+
 class Base(DeclarativeBase):
-    pass
+    metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
 
 class UserGroup(Base):
     __tablename__ = "user_groups"
-    __table_args__ = (CheckConstraint("name IN ('USER','MODERATOR','ADMIN')"),)
+    __table_args__ = (CheckConstraint("name IN ('USER','MODERATOR','ADMIN')", name="name"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(20), unique=True)
@@ -49,7 +60,7 @@ class User(Base):
 
 class UserProfile(Base):
     __tablename__ = "user_profiles"
-    __table_args__ = (CheckConstraint("gender IN ('MAN','WOMAN')"),)
+    __table_args__ = (CheckConstraint("gender IN ('MAN','WOMAN')", name="gender"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True)
@@ -133,7 +144,7 @@ movie_directors = _movie_link("movie_directors", "director_id", "directors")
 
 class Movie(Base):
     __tablename__ = "movies"
-    __table_args__ = (UniqueConstraint("name", "year", "time"), CheckConstraint("price >= 0"))
+    __table_args__ = (UniqueConstraint("name", "year", "time"), CheckConstraint("price >= 0", name="price"))
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     uuid: Mapped[str] = mapped_column(String(36), unique=True)
@@ -174,7 +185,8 @@ class Favorite(Base):
 
 class Review(Base):
     __tablename__ = "reviews"
-    __table_args__ = (CheckConstraint("reaction IN (-1,1)"), CheckConstraint("rating BETWEEN 1 AND 10"))
+    __table_args__ = (CheckConstraint("reaction IN (-1,1)", name="reaction"),
+                      CheckConstraint("rating BETWEEN 1 AND 10", name="rating"))
 
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
     movie_id: Mapped[int] = mapped_column(ForeignKey("movies.id", ondelete="CASCADE"), primary_key=True)
@@ -241,7 +253,7 @@ class OrderItem(Base):
 
 class Order(Base):
     __tablename__ = "orders"
-    __table_args__ = (CheckConstraint("status IN ('pending','paid','canceled')"),
+    __table_args__ = (CheckConstraint("status IN ('pending','paid','canceled')", name="status"),
                       Index("orders_user_status", "user_id", "status"))
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
@@ -268,7 +280,7 @@ class PaymentItem(Base):
 
 class Payment(Base):
     __tablename__ = "payments"
-    __table_args__ = (CheckConstraint("status IN ('successful','canceled','refunded')"),)
+    __table_args__ = (CheckConstraint("status IN ('successful','canceled','refunded')", name="status"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
@@ -286,7 +298,7 @@ class EmailOutbox(Base):
 
     __tablename__ = "email_outbox"
     __table_args__ = (
-        CheckConstraint("status IN ('pending','sending','sent','failed')"),
+        CheckConstraint("status IN ('pending','sending','sent','failed')", name="status"),
         Index("email_outbox_due", "status", "next_attempt_at"),
     )
 

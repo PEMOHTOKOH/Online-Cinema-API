@@ -1,6 +1,6 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from fastapi.responses import HTMLResponse
 
 from src.database.session import DB
@@ -13,7 +13,10 @@ router = APIRouter(tags=["Accounts"])
 
 @router.post("/account/register", status_code=201)
 def register(body: Register):
-    """Create an inactive user and queue a 24-hour activation email."""
+    """Create an inactive user and queue a 24-hour activation email.
+
+    The response does not reveal whether the email is already registered.
+    """
     service.register(body.email, body.password)
     return {"message": "Check your email for the activation link"}
 
@@ -77,7 +80,7 @@ def logout(body: Token):
 
 
 @router.get("/admin/users")
-def list_users(_: Admin, db: DB, offset: int = 0):
+def list_users(_: Admin, db: DB, offset: Annotated[int, Query(ge=0)] = 0):
     """List registered accounts and role assignments."""
     return service.list_users(db, offset)
 

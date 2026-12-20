@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterable
 from typing import Any, Literal
 from uuid import uuid4
@@ -36,7 +37,7 @@ REFERENCES: dict[str, type[Genre] | type[Star] | type[Director] | type[Certifica
     "genres": Genre, "stars": Star, "directors": Director, "certifications": Certification,
 }
 SORTS = {"price": Movie.price, "year": Movie.year, "popularity": Movie.votes,
-         "imdb": Movie.imdb, "name": func.casefold(Movie.name)}
+         "imdb": Movie.imdb, "name": func.lower(Movie.name)}
 WITH_CREDITS = (selectinload(Movie.genres), selectinload(Movie.stars), selectinload(Movie.directors))
 
 
@@ -77,10 +78,11 @@ def search(db: Session, filters: Filters, user_id: int | None = None) -> dict[st
         conditions.append(exists().where(movie_genres.c.movie_id == Movie.id,
                                          movie_genres.c.genre_id == filters.genre_id))
     if filters.q:
-        needle = func.casefold(filters.q)
+        # ILIKE is portable: PostgreSQL runs ILIKE, SQLite runs lower(x) LIKE lower(y).
+        pattern = "%" + re.sub(r"([\\%_])", r"\\\1", filters.q) + "%"
 
         def contains(column: Any) -> Any:
-            return func.instr(func.casefold(column), needle) > 0
+            return column.ilike(pattern, escape="\\")
 
         conditions.append(or_(
             contains(Movie.name), contains(Movie.description),
