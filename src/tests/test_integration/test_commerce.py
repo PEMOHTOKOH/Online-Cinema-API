@@ -1,7 +1,9 @@
 from types import SimpleNamespace
 
+import pytest
 import stripe
 from sqlalchemy import event, update
+from sqlalchemy.exc import OperationalError
 
 from src.database.models import Movie
 from src.database.session import engines, session_scope
@@ -105,3 +107,29 @@ def test_completed_checkout_cannot_be_canceled(client, accounts, monkeypatch):
                         lambda checkout_id, **kwargs: SimpleNamespace(status="complete"))
     assert client.post(f"/orders/{order['id']}/cancel", headers=reader).status_code == 409
     assert client.get(f"/orders/{order['id']}", headers=reader).json()["status"] == "pending"
+
+
+def test_database_error_after_stripe_call_expires_the_new_session(client, accounts, monkeypatch):
+    from src.services import commerce
+
+    reader, staff = accounts
+    _, order = place_order(client, reader, staff)
+    expired = []
+    calls = {"count": 0}
+    load_order = commerce._load_order
+
+    def flaky_load_order(*args):
+        calls["count"] += 1
+        if calls["count"] == 2:  # the write transaction after the Stripe call
+            raise OperationalError("UPDATE orders", {}, Exception("database is locked"))
+        return load_order(*args)
+
+    monkeypatch.setattr(commerce, "_load_order", flaky_load_order)
+    monkeypatch.setattr(stripe.checkout.Session, "create",
+                        lambda **kwargs: SimpleNamespace(id="cs_orphan", url="https://example.com/orphan"))
+    monkeypatch.setattr(stripe.checkout.Session, "retrieve",
+                        lambda checkout_id, **kwargs: SimpleNamespace(status="open"))
+    monkeypatch.setattr(stripe.checkout.Session, "expire", lambda checkout_id, **kwargs: expired.append(checkout_id))
+    with pytest.raises(OperationalError):
+        client.post(f"/orders/{order['id']}/checkout", headers=reader, json={"total_amount": "5.25"})
+    assert expired == ["cs_orphan"]
