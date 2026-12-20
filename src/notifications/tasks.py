@@ -11,7 +11,7 @@ from sqlalchemy import and_, delete, or_, select, update
 
 from src.config.settings import now
 from src.database.models import ActivationToken, EmailOutbox, PasswordResetToken, RefreshToken
-from src.database.session import initialize, session_scope
+from src.database.session import session_scope
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,6 @@ def retry_delay(attempts: int) -> int:
 
 @celery.task(name="cinema.purge_tokens")
 def purge_tokens() -> int:
-    initialize()
     removed = 0
     with session_scope(write=True) as db:
         for model in (ActivationToken, PasswordResetToken, RefreshToken):
@@ -47,7 +46,6 @@ def purge_tokens() -> int:
 
 @celery.task(name="cinema.purge_sent_email")
 def purge_sent_email() -> int:
-    initialize()
     with session_scope(write=True) as db:
         result = db.execute(delete(EmailOutbox).where(EmailOutbox.status == "sent",
                                                       EmailOutbox.sent_at <= now() - SENT_RETENTION))
@@ -117,7 +115,6 @@ def open_smtp() -> smtplib.SMTP:
 @celery.task(name="cinema.deliver_email")
 def deliver_email() -> int:
     """Send due emails. Delivery is at-least-once: rows are kept with their status, never deleted on send."""
-    initialize()
     worker = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     emails = claim_batch(worker)
     if not emails:

@@ -4,6 +4,7 @@ WORKDIR /app
 RUN pip install --no-cache-dir poetry==2.5.2
 COPY pyproject.toml poetry.lock ./
 RUN poetry install --only main --no-root
+COPY alembic.ini ./
 COPY src ./src
 COPY commands ./commands
 RUN mkdir /data && chown 10001:10001 /data
