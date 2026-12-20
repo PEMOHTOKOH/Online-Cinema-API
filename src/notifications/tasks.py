@@ -121,16 +121,17 @@ def deliver_email() -> int:
         return 0
     try:
         smtp = open_smtp()
-    except (OSError, smtplib.SMTPException) as error:
+    except Exception as error:
         for email in emails:
             mark_failed(email, worker, error)
         return 0
     sent = 0
     with smtp:
         for email in emails:
+            # Any error is isolated to its own email, so one bad row never strands the rest of the batch.
             try:
                 smtp.send_message(build_message(email))
-            except (OSError, smtplib.SMTPException) as error:
+            except Exception as error:
                 mark_failed(email, worker, error)
                 continue
             mark_sent(email.id, worker)
