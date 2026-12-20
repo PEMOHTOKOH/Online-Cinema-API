@@ -21,12 +21,17 @@ def database_url() -> str:
     return os.getenv("DATABASE_URL") or f"sqlite:///{os.getenv('DATABASE_PATH', 'cinema.sqlite3')}"
 
 
+def _lower(value: object) -> object:
+    return value.lower() if isinstance(value, str) else value
+
+
 def _configure_sqlite(engine: Engine) -> None:
     @event.listens_for(engine, "connect")
     def on_connect(dbapi_connection: Any, _: Any) -> None:
         # Let SQLAlchemy emit BEGIN itself so write sessions can take the lock up front.
         dbapi_connection.isolation_level = None
-        dbapi_connection.create_function("casefold", 1, str.casefold, deterministic=True)
+        # SQLite's built-in lower() only folds ASCII; this keeps lower()/ILIKE correct for any language.
+        dbapi_connection.create_function("lower", 1, _lower, deterministic=True)
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys = ON")
         cursor.execute("PRAGMA journal_mode = WAL")
