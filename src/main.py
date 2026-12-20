@@ -8,6 +8,7 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
@@ -102,8 +103,6 @@ def docs_login(message: bool = False):
 
 @app.post("/docs/login", include_in_schema=False)
 def open_docs(request: Request, email: Annotated[Text, Form()], password: Annotated[str, Form(max_length=128)]):
-    from pydantic import ValidationError
-
     origin = request.headers.get("origin")
     if origin and origin != base_url():
         raise HTTPException(403, "Origin is not allowed")

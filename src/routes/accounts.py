@@ -1,6 +1,6 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from fastapi.responses import HTMLResponse
 
 from src.database.session import DB
@@ -80,7 +80,7 @@ def logout(body: Token):
 
 
 @router.get("/admin/users")
-def list_users(_: Admin, db: DB, offset: int = 0):
+def list_users(_: Admin, db: DB, offset: Annotated[int, Query(ge=0)] = 0):
     """List registered accounts and role assignments."""
     return service.list_users(db, offset)
 
